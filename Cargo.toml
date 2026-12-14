@@ -1,0 +1,16 @@
+[package]
+name = "voicerust"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform, low-latency real-time voice changer in Rust"
+
+[dependencies]
+cpal = "0.15"
+eframe = "0.31"
+ringbuf = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
