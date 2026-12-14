@@ -22,21 +22,6 @@ A cross-platform, low-latency, real-time voice changer desktop application writt
   - Real-time Input & Output RMS/Peak level meters.
   - Clickless Master Bypass toggle and Input Gain / Output Volume controls.
 
-## Project Structure
-
-```text
-voicerust/
-├── Cargo.toml
-├── LICENSE
-├── README.md
-└── src/
-    ├── main.rs    # Application entry point
-    ├── state.rs   # Lock-free shared audio parameters, telemetry & presets
-    ├── dsp.rs     # Pure Rust DSP effects & biquad filters
-    ├── audio.rs   # cpal stream management & ringbuf pipeline
-    └── ui.rs      # eframe/egui dark-mode interface
-```
-
 ## Prerequisites
 
 - **Rust** (latest stable, edition 2024)
