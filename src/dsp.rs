@@ -19,7 +19,7 @@ fn flush_denormal(x: f32) -> f32 {
 }
 
 #[inline]
-fn soft_limit(x: f32) -> f32 {
+pub fn soft_limit(x: f32) -> f32 {
     let abs = x.abs();
     if abs <= 0.92 {
         x

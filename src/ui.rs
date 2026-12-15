@@ -7,7 +7,7 @@ use eframe::egui::{
     StrokeKind, Vec2,
 };
 
-use crate::audio::{AudioDeviceInfo, AudioEngine};
+use crate::audio::{AudioDeviceInfo, AudioEngine, MonitorState};
 use crate::dsp::linear_to_db;
 use crate::state::{Preset, SharedParams};
 
@@ -31,6 +31,7 @@ pub struct VoiceChangerApp {
     output_devices: Vec<AudioDeviceInfo>,
     selected_input: String,
     selected_output: String,
+    selected_monitor: Option<String>,
     buffer_frames: u32,
 
     active_preset: Option<Preset>,
@@ -49,25 +50,31 @@ impl VoiceChangerApp {
         let params = Arc::new(SharedParams::default());
         params.apply_preset(Preset::Clean);
 
-        let input_devices = AudioEngine::list_input_devices();
-        let output_devices = AudioEngine::list_output_devices();
+        let mut engine = AudioEngine::new();
+        let (input_devices, output_devices) = engine.list_devices();
 
         let selected_input = input_devices
             .first()
-            .map(|d| d.name.clone())
+            .map(|d| d.id.clone())
             .unwrap_or_default();
         let selected_output = output_devices
             .first()
-            .map(|d| d.name.clone())
+            .map(|d| d.id.clone())
             .unwrap_or_default();
+        let selected_monitor = output_devices
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| output_devices.first())
+            .map(|d| d.id.clone());
 
         Self {
-            engine: AudioEngine::new(),
+            engine,
             params,
             input_devices,
             output_devices,
             selected_input,
             selected_output,
+            selected_monitor,
             buffer_frames: 256,
             active_preset: Some(Preset::Clean),
             error_message: None,
@@ -79,26 +86,37 @@ impl VoiceChangerApp {
     }
 
     fn refresh_devices(&mut self) {
-        self.input_devices = AudioEngine::list_input_devices();
-        self.output_devices = AudioEngine::list_output_devices();
+        let (inputs, outputs) = self.engine.list_devices();
+        self.input_devices = inputs;
+        self.output_devices = outputs;
 
-        if !self.input_devices.iter().any(|d| d.name == self.selected_input) {
+        if !self.input_devices.iter().any(|d| d.id == self.selected_input) {
             self.selected_input = self
                 .input_devices
                 .first()
-                .map(|d| d.name.clone())
+                .map(|d| d.id.clone())
                 .unwrap_or_default();
         }
         if !self
             .output_devices
             .iter()
-            .any(|d| d.name == self.selected_output)
+            .any(|d| d.id == self.selected_output)
         {
             self.selected_output = self
                 .output_devices
                 .first()
-                .map(|d| d.name.clone())
+                .map(|d| d.id.clone())
                 .unwrap_or_default();
+        }
+        if let Some(ref mon_id) = self.selected_monitor
+            && !self.output_devices.iter().any(|d| d.id == *mon_id)
+        {
+            self.selected_monitor = self
+                .output_devices
+                .iter()
+                .find(|d| d.is_default)
+                .or_else(|| self.output_devices.first())
+                .map(|d| d.id.clone());
         }
     }
 
@@ -115,10 +133,11 @@ impl VoiceChangerApp {
             match self.engine.start(
                 &self.selected_input,
                 &self.selected_output,
+                self.selected_monitor.as_deref(),
                 self.buffer_frames,
                 Arc::clone(&self.params),
             ) {
-                Ok(_) => self.error_message = None,
+                Ok(info) => self.error_message = info.monitor_warning,
                 Err(err) => self.error_message = Some(err),
             }
         }
@@ -138,6 +157,17 @@ impl VoiceChangerApp {
         if self.engine.is_running() && self.params.stream_error.swap(false, Ordering::Relaxed) {
             self.error_message =
                 Some("Audio stream reported a device error. Check your connections.".to_string());
+        }
+        if self.engine.is_running()
+            && self
+                .params
+                .monitor_stream_error
+                .swap(false, Ordering::Relaxed)
+        {
+            self.error_message = Some(
+                "Monitor output stream reported a device error. Check your headphones/speaker."
+                    .to_string(),
+            );
         }
     }
 
@@ -297,20 +327,18 @@ impl VoiceChangerApp {
                             }
                         });
                     });
+                    let input_selected_label =
+                        device_display_label(&self.input_devices, &self.selected_input);
                     ui.add_enabled_ui(!running, |ui| {
                         egui::ComboBox::from_id_salt("input_device_combo")
                             .width(ui.available_width())
-                            .selected_text(truncate_label(&self.selected_input, 42))
+                            .selected_text(truncate_label(&input_selected_label, 42))
                             .show_ui(ui, |ui| {
                                 for dev in &self.input_devices {
-                                    let label = if dev.is_default {
-                                        format!("{} (Default)", dev.name)
-                                    } else {
-                                        dev.name.clone()
-                                    };
+                                    let label = format_device_label(dev);
                                     ui.selectable_value(
                                         &mut self.selected_input,
-                                        dev.name.clone(),
+                                        dev.id.clone(),
                                         label,
                                     );
                                 }
@@ -354,20 +382,18 @@ impl VoiceChangerApp {
                         });
                     });
 
+                    let output_selected_label =
+                        device_display_label(&self.output_devices, &self.selected_output);
                     ui.add_enabled_ui(!running, |ui| {
                         egui::ComboBox::from_id_salt("output_device_combo")
                             .width(ui.available_width())
-                            .selected_text(truncate_label(&self.selected_output, 42))
+                            .selected_text(truncate_label(&output_selected_label, 42))
                             .show_ui(ui, |ui| {
                                 for dev in &self.output_devices {
-                                    let label = if dev.is_default {
-                                        format!("{} (Default)", dev.name)
-                                    } else {
-                                        dev.name.clone()
-                                    };
+                                    let label = format_device_label(dev);
                                     ui.selectable_value(
                                         &mut self.selected_output,
-                                        dev.name.clone(),
+                                        dev.id.clone(),
                                         label,
                                     );
                                 }
@@ -385,6 +411,149 @@ impl VoiceChangerApp {
                         " dB",
                         1,
                     );
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            let same_as_output = self
+                .selected_monitor
+                .as_deref()
+                .is_some_and(|m| m == self.selected_output);
+            let live_monitor_state = self.engine.stream_info().map(|i| i.monitor);
+            let monitor_failed = live_monitor_state == Some(MonitorState::Failed);
+            let can_listen =
+                self.selected_monitor.is_some() && !same_as_output && !monitor_failed;
+
+            ui.columns(2, |cols| {
+                cols[0].vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Monitor Output Device (Listen Myself)")
+                                .color(TEXT_MUTED),
+                        );
+                        if let Some(state) = live_monitor_state {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (badge, color) = match state {
+                                    MonitorState::Active {
+                                        rate,
+                                        channels,
+                                        resampled,
+                                    } => {
+                                        let suffix = if resampled { " resamp" } else { "" };
+                                        (format!("{rate} Hz {channels}ch{suffix}"), ACCENT)
+                                    }
+                                    MonitorState::SameAsOutput => {
+                                        ("Same as Output".to_string(), WARN_AMBER)
+                                    }
+                                    MonitorState::Disabled => ("Off".to_string(), TEXT_MUTED),
+                                    MonitorState::Failed => ("Failed".to_string(), DANGER_RED),
+                                };
+                                ui.label(RichText::new(badge).size(11.0).color(color));
+                            });
+                        }
+                    });
+
+                    let mon_selected_text = match &self.selected_monitor {
+                        Some(id) => truncate_label(
+                            &device_display_label(&self.output_devices, id),
+                            42,
+                        ),
+                        None => "None (Disabled)".to_string(),
+                    };
+
+                    ui.add_enabled_ui(!running, |ui| {
+                        egui::ComboBox::from_id_salt("monitor_device_combo")
+                            .width(ui.available_width())
+                            .selected_text(mon_selected_text)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.selected_monitor,
+                                    None,
+                                    "None (Disabled)",
+                                );
+                                for dev in &self.output_devices {
+                                    let label = format_device_label(dev);
+                                    ui.selectable_value(
+                                        &mut self.selected_monitor,
+                                        Some(dev.id.clone()),
+                                        label,
+                                    );
+                                }
+                            });
+                    });
+                });
+
+                cols[1].vertical(|ui| {
+                    let listen_on = self.params.monitor_enabled.load(Ordering::Relaxed);
+                    let active_visual = listen_on && can_listen;
+
+                    ui.horizontal(|ui| {
+                        let (btn_fill, btn_stroke, btn_text) = if active_visual {
+                            (
+                                ACCENT_DIM,
+                                Stroke::new(1.5_f32, ACCENT),
+                                Color32::WHITE,
+                            )
+                        } else {
+                            (
+                                BG_CARD,
+                                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                Color32::LIGHT_GRAY,
+                            )
+                        };
+
+                        let listen_btn = egui::Button::new(
+                            RichText::new(if active_visual {
+                                "Listen Myself: ON"
+                            } else {
+                                "Listen Myself: OFF"
+                            })
+                            .strong()
+                            .size(12.5)
+                            .color(btn_text),
+                        )
+                        .fill(btn_fill)
+                        .stroke(btn_stroke)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(142.0, 26.0));
+
+                        if ui.add_enabled(can_listen, listen_btn).clicked() {
+                            self.params
+                                .monitor_enabled
+                                .store(!listen_on, Ordering::Relaxed);
+                        }
+
+                        ui.add_space(6.0);
+
+                        let (hint, hint_color) = if self.selected_monitor.is_none() {
+                            ("Select a monitor device to preview voice", TEXT_MUTED)
+                        } else if same_as_output {
+                            ("Matches Output Device (already audible)", WARN_AMBER)
+                        } else if monitor_failed {
+                            ("Monitor stream unavailable", DANGER_RED)
+                        } else if listen_on {
+                            ("Hearing modified voice live", ACCENT)
+                        } else {
+                            ("Preview modified voice in headphones", TEXT_MUTED)
+                        };
+                        ui.label(RichText::new(hint).size(11.5).color(hint_color));
+                    });
+
+                    ui.add_space(6.0);
+
+                    ui.add_enabled_ui(can_listen, |ui| {
+                        atomic_slider(
+                            ui,
+                            "Monitor Vol",
+                            &self.params.monitor_gain_db,
+                            -36.0..=12.0,
+                            " dB",
+                            1,
+                        );
+                    });
                 });
             });
         });
@@ -850,6 +1019,25 @@ fn peak_decay(current: f32, target: f32) -> f32 {
     } else {
         (current * 0.94).max(target)
     }
+}
+
+fn format_device_label(dev: &AudioDeviceInfo) -> String {
+    if dev.is_default {
+        format!("{} (Default)", dev.label)
+    } else {
+        dev.label.clone()
+    }
+}
+
+fn device_display_label(devices: &[AudioDeviceInfo], id: &str) -> String {
+    if id.is_empty() {
+        return "No device available".to_string();
+    }
+    devices
+        .iter()
+        .find(|d| d.id == id)
+        .map(format_device_label)
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn truncate_label(text: &str, max_chars: usize) -> String {

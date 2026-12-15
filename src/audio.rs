@@ -9,13 +9,26 @@ use cpal::{
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
-use crate::dsp::{DspChain, db_to_linear};
+use crate::dsp::{DspChain, db_to_linear, soft_limit};
 use crate::state::SharedParams;
 
 #[derive(Debug, Clone)]
 pub struct AudioDeviceInfo {
-    pub name: String,
+    pub id: String,
+    pub label: String,
     pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorState {
+    Disabled,
+    SameAsOutput,
+    Active {
+        rate: u32,
+        channels: u16,
+        resampled: bool,
+    },
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -26,21 +39,36 @@ pub struct StreamInfo {
     pub output_channels: u16,
     pub buffer_frames: u32,
     pub resampled: bool,
+    pub monitor: MonitorState,
+    pub monitor_warning: Option<String>,
 }
 
 pub struct AudioEngine {
-    active: Option<ActiveStreams>,
+    active: Option<ActiveBackend>,
+    #[cfg(target_os = "linux")]
+    use_pulse: bool,
+}
+
+enum ActiveBackend {
+    Cpal(ActiveStreams),
+    #[cfg(target_os = "linux")]
+    Pulse(crate::pulse::PulseActiveStreams),
 }
 
 struct ActiveStreams {
     _input: Stream,
     _output: Stream,
+    _monitor: Option<Stream>,
     info: StreamInfo,
 }
 
 impl AudioEngine {
     pub fn new() -> Self {
-        Self { active: None }
+        Self {
+            active: None,
+            #[cfg(target_os = "linux")]
+            use_pulse: false,
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -48,93 +76,102 @@ impl AudioEngine {
     }
 
     pub fn stream_info(&self) -> Option<&StreamInfo> {
-        self.active.as_ref().map(|a| &a.info)
+        self.active.as_ref().map(|a| match a {
+            ActiveBackend::Cpal(s) => &s.info,
+            #[cfg(target_os = "linux")]
+            ActiveBackend::Pulse(s) => &s.info,
+        })
     }
 
-    pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
-        let host = cpal::default_host();
-        let default_name = host.default_input_device().and_then(|d| d.name().ok());
-
-        let mut list = Vec::new();
-        if let Ok(devices) = host.input_devices() {
-            for dev in devices {
-                if let Ok(name) = dev.name() {
-                    let is_default = default_name.as_deref() == Some(name.as_str());
-                    list.push(AudioDeviceInfo { name, is_default });
-                }
+    pub fn list_devices(&mut self) -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(devices) = crate::pulse::list_devices() {
+                self.use_pulse = true;
+                return devices;
             }
+            self.use_pulse = false;
         }
-        list.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
-        list
-    }
 
-    pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
-        let host = cpal::default_host();
-        let default_name = host.default_output_device().and_then(|d| d.name().ok());
-
-        let mut list = Vec::new();
-        if let Ok(devices) = host.output_devices() {
-            for dev in devices {
-                if let Ok(name) = dev.name() {
-                    let is_default = default_name.as_deref() == Some(name.as_str());
-                    list.push(AudioDeviceInfo { name, is_default });
-                }
-            }
-        }
-        list.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
-        list
+        (list_cpal_input_devices(), list_cpal_output_devices())
     }
 
     pub fn start(
         &mut self,
-        input_device_name: &str,
-        output_device_name: &str,
+        input_device_id: &str,
+        output_device_id: &str,
+        monitor_device_id: Option<&str>,
         requested_buffer: u32,
         params: Arc<SharedParams>,
     ) -> Result<StreamInfo, String> {
         self.stop(&params);
         params.reset_telemetry();
 
+        #[cfg(target_os = "linux")]
+        if self.use_pulse {
+            let pulse_active = crate::pulse::start_streams(
+                input_device_id,
+                output_device_id,
+                monitor_device_id,
+                requested_buffer,
+                params,
+            )?;
+            let info = pulse_active.info.clone();
+            self.active = Some(ActiveBackend::Pulse(pulse_active));
+            return Ok(info);
+        }
+
         let host = cpal::default_host();
 
-        let input_dev = find_input_device(&host, input_device_name)
-            .ok_or_else(|| format!("Input device not found: {input_device_name}"))?;
-        let output_dev = find_output_device(&host, output_device_name)
-            .ok_or_else(|| format!("Output device not found: {output_device_name}"))?;
+        let input_dev = find_input_device(&host, input_device_id)
+            .ok_or_else(|| format!("Input device not found: {input_device_id}"))?;
+        let output_dev = find_output_device(&host, output_device_id)
+            .ok_or_else(|| format!("Output device not found: {output_device_id}"))?;
 
         let (in_supported, out_supported) = select_device_configs(&input_dev, &output_dev)?;
+        let input_rate = in_supported.sample_rate().0;
+        let output_rate = out_supported.sample_rate().0;
 
-        let in_fixed = make_stream_config(&in_supported, Some(requested_buffer));
-        let out_fixed = make_stream_config(&out_supported, Some(requested_buffer));
+        let monitor_target = match monitor_device_id {
+            Some(name) if !name.is_empty() && name == output_device_id => {
+                MonitorTarget::SameAsOutput
+            }
+            Some(name) if !name.is_empty() => MonitorTarget::Device(name),
+            _ => MonitorTarget::Disabled,
+        };
 
-        let (input_stream, output_stream) = match build_stream_pair(
+        let (
+            input_stream,
+            output_stream,
+            mut monitor_stream,
+            mut monitor_state,
+            mut monitor_warning,
+        ) = match build_all_streams(
+            &host,
             &input_dev,
-            in_supported.sample_format(),
-            &in_fixed,
+            &in_supported,
             &output_dev,
-            out_supported.sample_format(),
-            &out_fixed,
+            &out_supported,
+            monitor_target,
+            Some(requested_buffer),
             requested_buffer,
             Arc::clone(&params),
         ) {
-            Ok(pair) => pair,
-            Err(first_err) => {
-                let in_default = make_stream_config(&in_supported, None);
-                let out_default = make_stream_config(&out_supported, None);
-                build_stream_pair(
-                    &input_dev,
-                    in_supported.sample_format(),
-                    &in_default,
-                    &output_dev,
-                    out_supported.sample_format(),
-                    &out_default,
-                    requested_buffer,
-                    Arc::clone(&params),
-                )
-                .map_err(|fallback_err| {
-                    format!("{first_err} (default buffer fallback also failed: {fallback_err})")
-                })?
-            }
+            Ok(bundle) => bundle,
+            Err(first_err) => build_all_streams(
+                &host,
+                &input_dev,
+                &in_supported,
+                &output_dev,
+                &out_supported,
+                monitor_target,
+                None,
+                requested_buffer,
+                Arc::clone(&params),
+            )
+            .map_err(|fallback_err| {
+                format!("{first_err} (default buffer fallback also failed: {fallback_err})")
+            })?,
         };
 
         input_stream
@@ -144,8 +181,14 @@ impl AudioEngine {
             .play()
             .map_err(|e| format!("Failed to start output stream: {e}"))?;
 
-        let input_rate = in_supported.sample_rate().0;
-        let output_rate = out_supported.sample_rate().0;
+        if let Some(ref mon_stream) = monitor_stream
+            && let Err(err) = mon_stream.play()
+        {
+            monitor_stream = None;
+            monitor_state = MonitorState::Failed;
+            monitor_warning = Some(format!("Monitor stream failed to start: {err}"));
+        }
+
         let info = StreamInfo {
             input_rate,
             output_rate,
@@ -153,13 +196,16 @@ impl AudioEngine {
             output_channels: out_supported.channels(),
             buffer_frames: requested_buffer,
             resampled: input_rate != output_rate,
+            monitor: monitor_state,
+            monitor_warning,
         };
 
-        self.active = Some(ActiveStreams {
+        self.active = Some(ActiveBackend::Cpal(ActiveStreams {
             _input: input_stream,
             _output: output_stream,
+            _monitor: monitor_stream,
             info: info.clone(),
-        });
+        }));
 
         Ok(info)
     }
@@ -173,6 +219,199 @@ impl AudioEngine {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_alsa_virtual_noise(name: &str) -> bool {
+    matches!(
+        name,
+        "null" | "lavrate" | "samplerate" | "speexrate" | "speex" | "upmix" | "vdownmix" | "oss"
+    ) || name.starts_with("usbstream:")
+        || name.starts_with("surround")
+        || name.starts_with("iec958:")
+        || name.starts_with("front:")
+        || name.starts_with("dmix:")
+        || name.starts_with("dsnoop:")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_alsa_virtual_noise(_name: &str) -> bool {
+    false
+}
+
+fn list_cpal_input_devices() -> Vec<AudioDeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host.default_input_device().and_then(|d| d.name().ok());
+
+    let mut list = Vec::new();
+    if let Ok(devices) = host.input_devices() {
+        for dev in devices {
+            if let Ok(name) = dev.name() {
+                if is_alsa_virtual_noise(&name) {
+                    continue;
+                }
+                let is_default = default_name.as_deref() == Some(name.as_str());
+                list.push(AudioDeviceInfo {
+                    id: name.clone(),
+                    label: name,
+                    is_default,
+                });
+            }
+        }
+    }
+    list.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    list
+}
+
+fn list_cpal_output_devices() -> Vec<AudioDeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+
+    let mut list = Vec::new();
+    if let Ok(devices) = host.output_devices() {
+        for dev in devices {
+            if let Ok(name) = dev.name() {
+                if is_alsa_virtual_noise(&name) {
+                    continue;
+                }
+                let is_default = default_name.as_deref() == Some(name.as_str());
+                list.push(AudioDeviceInfo {
+                    id: name.clone(),
+                    label: name,
+                    is_default,
+                });
+            }
+        }
+    }
+    list.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    list
+}
+
+#[derive(Clone, Copy)]
+enum MonitorTarget<'a> {
+    Disabled,
+    SameAsOutput,
+    Device(&'a str),
+}
+
+type StreamBundle = (
+    Stream,
+    Stream,
+    Option<Stream>,
+    MonitorState,
+    Option<String>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn build_all_streams(
+    host: &cpal::Host,
+    input_dev: &Device,
+    in_supported: &SupportedStreamConfig,
+    output_dev: &Device,
+    out_supported: &SupportedStreamConfig,
+    monitor_target: MonitorTarget<'_>,
+    fixed_buffer: Option<u32>,
+    requested_buffer: u32,
+    params: Arc<SharedParams>,
+) -> Result<StreamBundle, String> {
+    let in_config = make_stream_config(in_supported, fixed_buffer);
+    let out_config = make_stream_config(out_supported, fixed_buffer);
+    let output_rate = out_config.sample_rate.0;
+
+    let (monitor_stream, monitor_prod, monitor_state, monitor_warning) = match monitor_target {
+        MonitorTarget::Disabled => (None, None, MonitorState::Disabled, None),
+        MonitorTarget::SameAsOutput => (None, None, MonitorState::SameAsOutput, None),
+        MonitorTarget::Device(mon_name) => {
+            match open_monitor_stream(
+                host,
+                mon_name,
+                output_rate,
+                fixed_buffer,
+                requested_buffer,
+                Arc::clone(&params),
+            ) {
+                Ok((stream, prod, state)) => (Some(stream), Some(prod), state, None),
+                Err(err) => (None, None, MonitorState::Failed, Some(err)),
+            }
+        }
+    };
+
+    let (input_stream, output_stream) = build_stream_pair(
+        input_dev,
+        in_supported.sample_format(),
+        &in_config,
+        output_dev,
+        out_supported.sample_format(),
+        &out_config,
+        requested_buffer,
+        monitor_prod,
+        params,
+    )?;
+
+    Ok((
+        input_stream,
+        output_stream,
+        monitor_stream,
+        monitor_state,
+        monitor_warning,
+    ))
+}
+
+fn open_monitor_stream(
+    host: &cpal::Host,
+    monitor_device_name: &str,
+    source_rate: u32,
+    fixed_buffer: Option<u32>,
+    requested_buffer: u32,
+    params: Arc<SharedParams>,
+) -> Result<(Stream, HeapProd<f32>, MonitorState), String> {
+    let monitor_dev = find_output_device(host, monitor_device_name)
+        .ok_or_else(|| format!("Monitor output device not found: {monitor_device_name}"))?;
+    let mon_supported = select_monitor_config(&monitor_dev, source_rate)?;
+    let mon_rate = mon_supported.sample_rate().0;
+    let mon_channels = mon_supported.channels();
+
+    let target_latency = (requested_buffer as usize).saturating_mul(2).max(256);
+    let rb_capacity = (target_latency * 4).max(2048);
+
+    let try_build = |buf_opt: Option<u32>| -> Result<(Stream, HeapProd<f32>), String> {
+        let mon_config = make_stream_config(&mon_supported, buf_opt);
+        let rb = HeapRb::<f32>::new(rb_capacity);
+        let (prod, cons) = rb.split();
+        let stream = dispatch_monitor_stream(
+            &monitor_dev,
+            mon_supported.sample_format(),
+            &mon_config,
+            cons,
+            Arc::clone(&params),
+            source_rate,
+            mon_rate,
+            target_latency,
+        )?;
+        Ok((stream, prod))
+    };
+
+    let (stream, prod) = match try_build(fixed_buffer) {
+        Ok(res) => res,
+        Err(_) if fixed_buffer.is_some() => try_build(None)?,
+        Err(err) => return Err(err),
+    };
+
+    let state = MonitorState::Active {
+        rate: mon_rate,
+        channels: mon_channels,
+        resampled: source_rate != mon_rate,
+    };
+
+    Ok((stream, prod, state))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_stream_pair(
     input_dev: &Device,
@@ -182,6 +421,7 @@ fn build_stream_pair(
     out_format: SampleFormat,
     out_config: &StreamConfig,
     requested_buffer: u32,
+    monitor_prod: Option<HeapProd<f32>>,
     params: Arc<SharedParams>,
 ) -> Result<(Stream, Stream), String> {
     let input_rate = in_config.sample_rate.0;
@@ -203,6 +443,7 @@ fn build_stream_pair(
         out_format,
         out_config,
         cons,
+        monitor_prod,
         dsp,
         params,
         input_rate,
@@ -258,6 +499,18 @@ fn select_device_configs(
     }
 
     Ok((default_in, default_out))
+}
+
+fn select_monitor_config(
+    monitor_dev: &Device,
+    preferred_rate: u32,
+) -> Result<SupportedStreamConfig, String> {
+    if let Some(cfg) = find_config_for_rate(monitor_dev, false, SampleRate(preferred_rate)) {
+        return Ok(cfg);
+    }
+    monitor_dev
+        .default_output_config()
+        .map_err(|e| format!("Could not query monitor output config: {e}"))
 }
 
 fn find_config_for_rate(
@@ -392,6 +645,7 @@ fn dispatch_output_stream(
     format: SampleFormat,
     config: &StreamConfig,
     cons: HeapCons<f32>,
+    monitor_prod: Option<HeapProd<f32>>,
     dsp: DspChain,
     params: Arc<SharedParams>,
     input_rate: u32,
@@ -403,6 +657,7 @@ fn dispatch_output_stream(
             device,
             config,
             cons,
+            monitor_prod,
             dsp,
             params,
             input_rate,
@@ -413,6 +668,7 @@ fn dispatch_output_stream(
             device,
             config,
             cons,
+            monitor_prod,
             dsp,
             params,
             input_rate,
@@ -423,6 +679,7 @@ fn dispatch_output_stream(
             device,
             config,
             cons,
+            monitor_prod,
             dsp,
             params,
             input_rate,
@@ -433,6 +690,7 @@ fn dispatch_output_stream(
             device,
             config,
             cons,
+            monitor_prod,
             dsp,
             params,
             input_rate,
@@ -443,6 +701,7 @@ fn dispatch_output_stream(
             device,
             config,
             cons,
+            monitor_prod,
             dsp,
             params,
             input_rate,
@@ -458,6 +717,7 @@ fn build_typed_output<T>(
     device: &Device,
     config: &StreamConfig,
     mut cons: HeapCons<f32>,
+    mut monitor_prod: Option<HeapProd<f32>>,
     mut dsp: DspChain,
     params: Arc<SharedParams>,
     input_rate: u32,
@@ -537,6 +797,10 @@ where
 
                     let processed = dsp.process_sample(raw_sample, &params);
 
+                    if let Some(ref mut mon_prod) = monitor_prod {
+                        let _ = mon_prod.try_push(processed);
+                    }
+
                     sum_sq += processed * processed;
                     let abs = processed.abs();
                     if abs > peak {
@@ -562,4 +826,179 @@ where
             None,
         )
         .map_err(|e| format!("Failed to open output stream: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_monitor_stream(
+    device: &Device,
+    format: SampleFormat,
+    config: &StreamConfig,
+    cons: HeapCons<f32>,
+    params: Arc<SharedParams>,
+    source_rate: u32,
+    monitor_rate: u32,
+    target_latency: usize,
+) -> Result<Stream, String> {
+    match format {
+        SampleFormat::F32 => build_typed_monitor::<f32>(
+            device,
+            config,
+            cons,
+            params,
+            source_rate,
+            monitor_rate,
+            target_latency,
+        ),
+        SampleFormat::I16 => build_typed_monitor::<i16>(
+            device,
+            config,
+            cons,
+            params,
+            source_rate,
+            monitor_rate,
+            target_latency,
+        ),
+        SampleFormat::U16 => build_typed_monitor::<u16>(
+            device,
+            config,
+            cons,
+            params,
+            source_rate,
+            monitor_rate,
+            target_latency,
+        ),
+        SampleFormat::I32 => build_typed_monitor::<i32>(
+            device,
+            config,
+            cons,
+            params,
+            source_rate,
+            monitor_rate,
+            target_latency,
+        ),
+        SampleFormat::F64 => build_typed_monitor::<f64>(
+            device,
+            config,
+            cons,
+            params,
+            source_rate,
+            monitor_rate,
+            target_latency,
+        ),
+        other => Err(format!("Unsupported monitor sample format: {other:?}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_typed_monitor<T>(
+    device: &Device,
+    config: &StreamConfig,
+    mut cons: HeapCons<f32>,
+    params: Arc<SharedParams>,
+    source_rate: u32,
+    monitor_rate: u32,
+    target_latency: usize,
+) -> Result<Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = (config.channels as usize).max(1);
+    let ratio = (source_rate as f64) / (monitor_rate as f64);
+    let same_rate = source_rate == monitor_rate;
+    let high_water = target_latency.saturating_mul(3);
+    let fade_step = 1.0 / (monitor_rate as f32 * 0.005).max(1.0);
+
+    let err_params = Arc::clone(&params);
+
+    let mut frac_pos: f64 = 0.0;
+    let mut prev_in: f32 = 0.0;
+    let mut curr_in: f32 = 0.0;
+    let mut last_valid: f32 = 0.0;
+    let mut monitor_fade: f32 = if params.monitor_enabled.load(Ordering::Relaxed) {
+        1.0
+    } else {
+        0.0
+    };
+    let mut smoothed_gain = db_to_linear(params.monitor_gain_db.load().clamp(-36.0, 12.0));
+
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _| {
+                let occ = cons.occupied_len();
+                if occ > high_water {
+                    let drop_count = occ - target_latency;
+                    for _ in 0..drop_count {
+                        if let Some(s) = cons.try_pop() {
+                            prev_in = curr_in;
+                            curr_in = s;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                let enabled = params.monitor_enabled.load(Ordering::Relaxed);
+                let target_gain = db_to_linear(params.monitor_gain_db.load().clamp(-36.0, 12.0));
+
+                for frame in data.chunks_exact_mut(channels) {
+                    let raw_sample = if same_rate {
+                        match cons.try_pop() {
+                            Some(s) => {
+                                last_valid = s;
+                                s
+                            }
+                            None => {
+                                last_valid *= 0.95;
+                                last_valid
+                            }
+                        }
+                    } else {
+                        frac_pos += ratio;
+                        while frac_pos >= 1.0 {
+                            frac_pos -= 1.0;
+                            prev_in = curr_in;
+                            match cons.try_pop() {
+                                Some(s) => {
+                                    curr_in = s;
+                                    last_valid = s;
+                                }
+                                None => {
+                                    curr_in *= 0.95;
+                                    last_valid = curr_in;
+                                    break;
+                                }
+                            }
+                        }
+                        let t = frac_pos as f32;
+                        prev_in + (curr_in - prev_in) * t
+                    };
+
+                    if enabled {
+                        monitor_fade = (monitor_fade + fade_step).min(1.0);
+                    } else {
+                        monitor_fade = (monitor_fade - fade_step).max(0.0);
+                    }
+
+                    smoothed_gain += 0.005 * (target_gain - smoothed_gain);
+                    let mon_sample = if monitor_fade > 0.0 {
+                        soft_limit(raw_sample * smoothed_gain) * monitor_fade
+                    } else {
+                        0.0
+                    };
+
+                    let out_sample = T::from_sample(mon_sample);
+                    for slot in frame.iter_mut() {
+                        *slot = out_sample;
+                    }
+                }
+            },
+            move |_| {
+                err_params
+                    .monitor_stream_error
+                    .store(true, Ordering::Relaxed);
+            },
+            None,
+        )
+        .map_err(|e| format!("Failed to open monitor output stream: {e}"))
 }

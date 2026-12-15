@@ -57,6 +57,8 @@ pub struct SharedParams {
     pub bypass: AtomicBool,
     pub input_gain_db: AtomicF32,
     pub output_gain_db: AtomicF32,
+    pub monitor_enabled: AtomicBool,
+    pub monitor_gain_db: AtomicF32,
 
     pub gate_enabled: AtomicBool,
     pub gate_threshold_db: AtomicF32,
@@ -95,6 +97,7 @@ pub struct SharedParams {
     pub overruns: AtomicU32,
     pub underruns: AtomicU32,
     pub stream_error: AtomicBool,
+    pub monitor_stream_error: AtomicBool,
 }
 
 impl Default for SharedParams {
@@ -103,6 +106,8 @@ impl Default for SharedParams {
             bypass: AtomicBool::new(false),
             input_gain_db: AtomicF32::new(0.0),
             output_gain_db: AtomicF32::new(0.0),
+            monitor_enabled: AtomicBool::new(false),
+            monitor_gain_db: AtomicF32::new(0.0),
 
             gate_enabled: AtomicBool::new(true),
             gate_threshold_db: AtomicF32::new(-48.0),
@@ -141,6 +146,7 @@ impl Default for SharedParams {
             overruns: AtomicU32::new(0),
             underruns: AtomicU32::new(0),
             stream_error: AtomicBool::new(false),
+            monitor_stream_error: AtomicBool::new(false),
         }
     }
 }
@@ -154,6 +160,7 @@ impl SharedParams {
         self.overruns.store(0, Ordering::Relaxed);
         self.underruns.store(0, Ordering::Relaxed);
         self.stream_error.store(false, Ordering::Relaxed);
+        self.monitor_stream_error.store(false, Ordering::Relaxed);
     }
 
     pub fn apply_preset(&self, preset: Preset) {

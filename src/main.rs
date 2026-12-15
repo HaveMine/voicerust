@@ -1,5 +1,7 @@
 mod audio;
 mod dsp;
+#[cfg(target_os = "linux")]
+mod pulse;
 mod state;
 mod ui;
 
