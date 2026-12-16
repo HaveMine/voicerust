@@ -9,7 +9,9 @@ use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        vsync: false,
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("voicerust")
             .with_title("VoiceRust — Real-Time Voice Changer")
             .with_inner_size([960.0, 720.0])
             .with_min_inner_size([740.0, 560.0]),

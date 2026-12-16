@@ -19,6 +19,32 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+pub fn is_virtual_output_device(dev: &AudioDeviceInfo) -> bool {
+    let id = dev.id.to_ascii_lowercase();
+    let label = dev.label.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "cable input",
+        "vb-audio",
+        "vb-cable",
+        "voicemeeter",
+        "virtual cable",
+        "virtual audio",
+        "blackhole",
+        "soundflower",
+        "loopback",
+        "null-sink",
+        "null_sink",
+        "voicerust",
+        "virtual_mic",
+        "virtual-mic",
+        "virtual mic",
+        "virtual_sink",
+        "virtual-sink",
+        "virtual sink",
+    ];
+    PATTERNS.iter().any(|p| id.contains(p) || label.contains(p))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorState {
     Disabled,
@@ -57,7 +83,7 @@ enum ActiveBackend {
 
 struct ActiveStreams {
     _input: Stream,
-    _output: Stream,
+    _output: Option<Stream>,
     _monitor: Option<Stream>,
     info: StreamInfo,
 }
@@ -99,13 +125,20 @@ impl AudioEngine {
     pub fn start(
         &mut self,
         input_device_id: &str,
-        output_device_id: &str,
+        output_device_id: Option<&str>,
         monitor_device_id: Option<&str>,
         requested_buffer: u32,
         params: Arc<SharedParams>,
     ) -> Result<StreamInfo, String> {
         self.stop(&params);
         params.reset_telemetry();
+
+        let output_device_id = output_device_id.filter(|s| !s.is_empty());
+        let monitor_device_id = monitor_device_id.filter(|s| !s.is_empty());
+
+        if output_device_id.is_none() && monitor_device_id.is_none() {
+            return Err("Select an Output Device or a Monitor Output Device first.".to_string());
+        }
 
         #[cfg(target_os = "linux")]
         if self.use_pulse {
@@ -125,19 +158,84 @@ impl AudioEngine {
 
         let input_dev = find_input_device(&host, input_device_id)
             .ok_or_else(|| format!("Input device not found: {input_device_id}"))?;
-        let output_dev = find_output_device(&host, output_device_id)
-            .ok_or_else(|| format!("Output device not found: {output_device_id}"))?;
+
+        let Some(out_id) = output_device_id else {
+            let mon_id = monitor_device_id.ok_or_else(|| {
+                "Select an Output Device or a Monitor Output Device first.".to_string()
+            })?;
+            let monitor_dev = find_output_device(&host, mon_id)
+                .ok_or_else(|| format!("Monitor output device not found: {mon_id}"))?;
+            let (in_supported, mon_supported) = select_device_configs(&input_dev, &monitor_dev)?;
+            let input_rate = in_supported.sample_rate().0;
+            let mon_rate = mon_supported.sample_rate().0;
+
+            let (input_stream, monitor_stream) = match build_monitor_only_pair(
+                &input_dev,
+                &in_supported,
+                &monitor_dev,
+                &mon_supported,
+                Some(requested_buffer),
+                requested_buffer,
+                Arc::clone(&params),
+            ) {
+                Ok(pair) => pair,
+                Err(first_err) => build_monitor_only_pair(
+                    &input_dev,
+                    &in_supported,
+                    &monitor_dev,
+                    &mon_supported,
+                    None,
+                    requested_buffer,
+                    Arc::clone(&params),
+                )
+                .map_err(|fallback_err| {
+                    format!("{first_err} (default buffer fallback also failed: {fallback_err})")
+                })?,
+            };
+
+            input_stream
+                .play()
+                .map_err(|e| format!("Failed to start input stream: {e}"))?;
+            monitor_stream
+                .play()
+                .map_err(|e| format!("Failed to start monitor stream: {e}"))?;
+
+            let info = StreamInfo {
+                input_rate,
+                output_rate: mon_rate,
+                input_channels: in_supported.channels(),
+                output_channels: mon_supported.channels(),
+                buffer_frames: requested_buffer,
+                resampled: input_rate != mon_rate,
+                monitor: MonitorState::Active {
+                    rate: mon_rate,
+                    channels: mon_supported.channels(),
+                    resampled: input_rate != mon_rate,
+                },
+                monitor_warning: None,
+            };
+
+            self.active = Some(ActiveBackend::Cpal(ActiveStreams {
+                _input: input_stream,
+                _output: None,
+                _monitor: Some(monitor_stream),
+                info: info.clone(),
+            }));
+
+            return Ok(info);
+        };
+
+        let output_dev = find_output_device(&host, out_id)
+            .ok_or_else(|| format!("Output device not found: {out_id}"))?;
 
         let (in_supported, out_supported) = select_device_configs(&input_dev, &output_dev)?;
         let input_rate = in_supported.sample_rate().0;
         let output_rate = out_supported.sample_rate().0;
 
         let monitor_target = match monitor_device_id {
-            Some(name) if !name.is_empty() && name == output_device_id => {
-                MonitorTarget::SameAsOutput
-            }
-            Some(name) if !name.is_empty() => MonitorTarget::Device(name),
-            _ => MonitorTarget::Disabled,
+            Some(name) if name == out_id => MonitorTarget::SameAsOutput,
+            Some(name) => MonitorTarget::Device(name),
+            None => MonitorTarget::Disabled,
         };
 
         let (
@@ -202,7 +300,7 @@ impl AudioEngine {
 
         self.active = Some(ActiveBackend::Cpal(ActiveStreams {
             _input: input_stream,
-            _output: output_stream,
+            _output: Some(output_stream),
             _monitor: monitor_stream,
             info: info.clone(),
         }));
@@ -389,6 +487,7 @@ fn open_monitor_stream(
             mon_supported.sample_format(),
             &mon_config,
             cons,
+            None,
             Arc::clone(&params),
             source_rate,
             mon_rate,
@@ -410,6 +509,50 @@ fn open_monitor_stream(
     };
 
     Ok((stream, prod, state))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_monitor_only_pair(
+    input_dev: &Device,
+    in_supported: &SupportedStreamConfig,
+    monitor_dev: &Device,
+    mon_supported: &SupportedStreamConfig,
+    fixed_buffer: Option<u32>,
+    requested_buffer: u32,
+    params: Arc<SharedParams>,
+) -> Result<(Stream, Stream), String> {
+    let in_config = make_stream_config(in_supported, fixed_buffer);
+    let mon_config = make_stream_config(mon_supported, fixed_buffer);
+    let input_rate = in_config.sample_rate.0;
+    let mon_rate = mon_config.sample_rate.0;
+
+    let target_latency = (requested_buffer as usize).saturating_mul(2).max(256);
+    let rb_capacity = (target_latency * 4).max(2048);
+
+    let rb = HeapRb::<f32>::new(rb_capacity);
+    let (prod, cons) = rb.split();
+
+    let input_stream = dispatch_input_stream(
+        input_dev,
+        in_supported.sample_format(),
+        &in_config,
+        prod,
+        Arc::clone(&params),
+    )?;
+
+    let monitor_stream = dispatch_monitor_stream(
+        monitor_dev,
+        mon_supported.sample_format(),
+        &mon_config,
+        cons,
+        Some(DspChain::new(mon_rate as f32)),
+        params,
+        input_rate,
+        mon_rate,
+        target_latency,
+    )?;
+
+    Ok((input_stream, monitor_stream))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -834,6 +977,7 @@ fn dispatch_monitor_stream(
     format: SampleFormat,
     config: &StreamConfig,
     cons: HeapCons<f32>,
+    dsp: Option<DspChain>,
     params: Arc<SharedParams>,
     source_rate: u32,
     monitor_rate: u32,
@@ -844,6 +988,7 @@ fn dispatch_monitor_stream(
             device,
             config,
             cons,
+            dsp,
             params,
             source_rate,
             monitor_rate,
@@ -853,6 +998,7 @@ fn dispatch_monitor_stream(
             device,
             config,
             cons,
+            dsp,
             params,
             source_rate,
             monitor_rate,
@@ -862,6 +1008,7 @@ fn dispatch_monitor_stream(
             device,
             config,
             cons,
+            dsp,
             params,
             source_rate,
             monitor_rate,
@@ -871,6 +1018,7 @@ fn dispatch_monitor_stream(
             device,
             config,
             cons,
+            dsp,
             params,
             source_rate,
             monitor_rate,
@@ -880,6 +1028,7 @@ fn dispatch_monitor_stream(
             device,
             config,
             cons,
+            dsp,
             params,
             source_rate,
             monitor_rate,
@@ -894,6 +1043,7 @@ fn build_typed_monitor<T>(
     device: &Device,
     config: &StreamConfig,
     mut cons: HeapCons<f32>,
+    mut dsp: Option<DspChain>,
     params: Arc<SharedParams>,
     source_rate: u32,
     monitor_rate: u32,
@@ -907,6 +1057,7 @@ where
     let same_rate = source_rate == monitor_rate;
     let high_water = target_latency.saturating_mul(3);
     let fade_step = 1.0 / (monitor_rate as f32 * 0.005).max(1.0);
+    let is_primary_dsp = dsp.is_some();
 
     let err_params = Arc::clone(&params);
 
@@ -941,6 +1092,10 @@ where
                 let enabled = params.monitor_enabled.load(Ordering::Relaxed);
                 let target_gain = db_to_linear(params.monitor_gain_db.load().clamp(-36.0, 12.0));
 
+                let mut sum_sq = 0.0_f32;
+                let mut peak = 0.0_f32;
+                let mut frames = 0_u32;
+
                 for frame in data.chunks_exact_mut(channels) {
                     let raw_sample = if same_rate {
                         match cons.try_pop() {
@@ -949,6 +1104,9 @@ where
                                 s
                             }
                             None => {
+                                if is_primary_dsp {
+                                    params.underruns.fetch_add(1, Ordering::Relaxed);
+                                }
                                 last_valid *= 0.95;
                                 last_valid
                             }
@@ -964,6 +1122,9 @@ where
                                     last_valid = s;
                                 }
                                 None => {
+                                    if is_primary_dsp {
+                                        params.underruns.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     curr_in *= 0.95;
                                     last_valid = curr_in;
                                     break;
@@ -974,6 +1135,19 @@ where
                         prev_in + (curr_in - prev_in) * t
                     };
 
+                    let processed = if let Some(ref mut chain) = dsp {
+                        let p = chain.process_sample(raw_sample, &params);
+                        sum_sq += p * p;
+                        let abs = p.abs();
+                        if abs > peak {
+                            peak = abs;
+                        }
+                        frames += 1;
+                        p
+                    } else {
+                        raw_sample
+                    };
+
                     if enabled {
                         monitor_fade = (monitor_fade + fade_step).min(1.0);
                     } else {
@@ -982,7 +1156,7 @@ where
 
                     smoothed_gain += 0.005 * (target_gain - smoothed_gain);
                     let mon_sample = if monitor_fade > 0.0 {
-                        soft_limit(raw_sample * smoothed_gain) * monitor_fade
+                        soft_limit(processed * smoothed_gain) * monitor_fade
                     } else {
                         0.0
                     };
@@ -992,11 +1166,21 @@ where
                         *slot = out_sample;
                     }
                 }
+
+                if is_primary_dsp && frames > 0 {
+                    let rms = (sum_sq / frames as f32).sqrt();
+                    params.output_rms.store(rms);
+                    params.output_peak.store(peak);
+                }
             },
             move |_| {
-                err_params
-                    .monitor_stream_error
-                    .store(true, Ordering::Relaxed);
+                if is_primary_dsp {
+                    err_params.stream_error.store(true, Ordering::Relaxed);
+                } else {
+                    err_params
+                        .monitor_stream_error
+                        .store(true, Ordering::Relaxed);
+                }
             },
             None,
         )

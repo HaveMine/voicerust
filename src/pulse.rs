@@ -213,6 +213,7 @@ unsafe extern "C" {
         data: *mut *mut c_void,
         nbytes: *mut usize,
     ) -> c_int;
+    fn pa_stream_cancel_write(p: *mut PaStream) -> c_int;
     fn pa_stream_write(
         p: *mut PaStream,
         data: *const c_void,
@@ -569,6 +570,7 @@ struct OutputCallbackState {
 
 struct MonitorCallbackState {
     cons: HeapCons<f32>,
+    dsp: Option<DspChain>,
     params: Arc<SharedParams>,
     target_latency: usize,
     high_water: usize,
@@ -662,6 +664,7 @@ unsafe extern "C" fn output_write_cb(
         }
         let aligned_bytes = (chunk_bytes / 8) * 8;
         if aligned_bytes == 0 {
+            let _ = unsafe { pa_stream_cancel_write(stream) };
             break;
         }
 
@@ -734,22 +737,32 @@ unsafe extern "C" fn monitor_write_cb(
 
     let enabled = state.params.monitor_enabled.load(Ordering::Relaxed);
     let target_gain = db_to_linear(state.params.monitor_gain_db.load().clamp(-36.0, 12.0));
+    let is_primary_dsp = state.dsp.is_some();
 
     let mut remaining = requested_bytes;
+    let mut sum_sq = 0.0_f32;
+    let mut peak = 0.0_f32;
+    let mut frames = 0_u32;
+
     while remaining >= 8 {
         let mut buf_ptr: *mut c_void = null_mut();
         let mut chunk_bytes = remaining;
         if unsafe { pa_stream_begin_write(stream, &mut buf_ptr, &mut chunk_bytes) } < 0
             || buf_ptr.is_null()
         {
-            state
-                .params
-                .monitor_stream_error
-                .store(true, Ordering::Relaxed);
+            if is_primary_dsp {
+                state.params.stream_error.store(true, Ordering::Relaxed);
+            } else {
+                state
+                    .params
+                    .monitor_stream_error
+                    .store(true, Ordering::Relaxed);
+            }
             break;
         }
         let aligned_bytes = (chunk_bytes / 8) * 8;
         if aligned_bytes == 0 {
+            let _ = unsafe { pa_stream_cancel_write(stream) };
             break;
         }
 
@@ -762,9 +775,25 @@ unsafe extern "C" fn monitor_write_cb(
                     s
                 }
                 None => {
+                    if is_primary_dsp {
+                        state.params.underruns.fetch_add(1, Ordering::Relaxed);
+                    }
                     state.last_valid *= 0.95;
                     state.last_valid
                 }
+            };
+
+            let processed = if let Some(ref mut dsp) = state.dsp {
+                let p = dsp.process_sample(raw, &state.params);
+                sum_sq += p * p;
+                let abs = p.abs();
+                if abs > peak {
+                    peak = abs;
+                }
+                frames += 1;
+                p
+            } else {
+                raw
             };
 
             if enabled {
@@ -775,7 +804,7 @@ unsafe extern "C" fn monitor_write_cb(
 
             state.smoothed_gain += 0.005 * (target_gain - state.smoothed_gain);
             let mon_sample = if state.monitor_fade > 0.0 {
-                soft_limit(raw * state.smoothed_gain) * state.monitor_fade
+                soft_limit(processed * state.smoothed_gain) * state.monitor_fade
             } else {
                 0.0
             };
@@ -788,14 +817,24 @@ unsafe extern "C" fn monitor_write_cb(
         if unsafe { pa_stream_write(stream, buf_ptr, aligned_bytes, None, 0, PA_SEEK_RELATIVE) }
             < 0
         {
-            state
-                .params
-                .monitor_stream_error
-                .store(true, Ordering::Relaxed);
+            if is_primary_dsp {
+                state.params.stream_error.store(true, Ordering::Relaxed);
+            } else {
+                state
+                    .params
+                    .monitor_stream_error
+                    .store(true, Ordering::Relaxed);
+            }
             break;
         }
 
         remaining = remaining.saturating_sub(aligned_bytes);
+    }
+
+    if is_primary_dsp && frames > 0 {
+        let rms = (sum_sq / frames as f32).sqrt();
+        state.params.output_rms.store(rms);
+        state.params.output_peak.store(peak);
     }
 }
 
@@ -896,11 +935,18 @@ impl Drop for PulseActiveStreams {
 
 pub fn start_streams(
     input_device_id: &str,
-    output_device_id: &str,
+    output_device_id: Option<&str>,
     monitor_device_id: Option<&str>,
     requested_buffer: u32,
     params: Arc<SharedParams>,
 ) -> Result<PulseActiveStreams, String> {
+    let output_device_id = output_device_id.filter(|s| !s.is_empty());
+    let monitor_device_id = monitor_device_id.filter(|s| !s.is_empty());
+
+    if output_device_id.is_none() && monitor_device_id.is_none() {
+        return Err("Select an Output Device or a Monitor Output Device first.".to_string());
+    }
+
     let session = PulseSession::connect()?;
     let defaults = session.query_server_info();
     let sample_rate = if defaults.sample_rate >= 16_000 {
@@ -968,166 +1014,264 @@ pub fn start_streams(
 
     let in_dev_c = CString::new(input_device_id)
         .map_err(|_| "Invalid input device identifier".to_string())?;
-    let out_dev_c = CString::new(output_device_id)
-        .map_err(|_| "Invalid output device identifier".to_string())?;
-
-    let mut monitor_prod: Option<HeapProd<f32>> = None;
+    let fade_step = 1.0 / (sample_rate as f32 * 0.005).max(1.0);
 
     unsafe { pa_threaded_mainloop_lock(ml) };
 
-    match monitor_device_id {
-        Some(mon_id) if !mon_id.is_empty() && mon_id == output_device_id => {
-            active.info.monitor = MonitorState::SameAsOutput;
-        }
-        Some(mon_id) if !mon_id.is_empty() => match CString::new(mon_id) {
-            Ok(mon_dev_c) => {
-                let mon_rb = HeapRb::<f32>::new(rb_capacity);
-                let (m_prod, m_cons) = mon_rb.split();
-                let mon_stream =
-                    unsafe { pa_stream_new(ctx, c"VoiceRust Monitor".as_ptr(), &out_spec, null()) };
-                if mon_stream.is_null() {
-                    active.info.monitor = MonitorState::Failed;
-                    active.info.monitor_warning =
-                        Some(format!("Failed to create monitor stream: {}", pa_error_string(ctx)));
-                } else {
-                    let fade_step = 1.0 / (sample_rate as f32 * 0.005).max(1.0);
-                    let mon_state = Box::into_raw(Box::new(MonitorCallbackState {
-                        cons: m_cons,
-                        params: Arc::clone(&params),
-                        target_latency,
-                        high_water: target_latency.saturating_mul(3),
-                        last_valid: 0.0,
-                        monitor_fade: if params.monitor_enabled.load(Ordering::Relaxed) {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                        fade_step,
-                        smoothed_gain: db_to_linear(
-                            params.monitor_gain_db.load().clamp(-36.0, 12.0),
-                        ),
-                    }));
-                    unsafe {
-                        pa_stream_set_state_callback(
-                            mon_stream,
-                            Some(stream_state_signal_cb),
-                            ml as *mut c_void,
-                        );
-                        pa_stream_set_write_callback(
-                            mon_stream,
-                            Some(monitor_write_cb),
-                            mon_state as *mut c_void,
-                        );
-                    }
-                    let rc = unsafe {
-                        pa_stream_connect_playback(
-                            mon_stream,
-                            mon_dev_c.as_ptr(),
-                            &play_attr,
-                            PA_STREAM_ADJUST_LATENCY,
-                            null(),
-                            null_mut(),
-                        )
-                    };
-                    let ready = if rc < 0 {
-                        Err(format!(
-                            "Could not connect monitor stream: {}",
-                            pa_error_string(ctx)
-                        ))
-                    } else {
-                        wait_stream_ready(ml, ctx, mon_stream, "Monitor")
-                    };
+    if let Some(out_id) = output_device_id {
+        let out_dev_c = match CString::new(out_id) {
+            Ok(c) => c,
+            Err(_) => {
+                unsafe { pa_threaded_mainloop_unlock(ml) };
+                return Err("Invalid output device identifier".to_string());
+            }
+        };
 
-                    match ready {
-                        Ok(()) => {
-                            unsafe {
-                                pa_stream_set_state_callback(
-                                    mon_stream,
-                                    Some(runtime_monitor_error_cb),
-                                    Arc::as_ptr(&params) as *mut c_void,
-                                );
-                            }
-                            active.monitor_stream = mon_stream;
-                            active.monitor_ctx = mon_state;
-                            monitor_prod = Some(m_prod);
-                            active.info.monitor = MonitorState::Active {
-                                rate: sample_rate,
-                                channels: 2,
-                                resampled: false,
-                            };
+        let mut monitor_prod: Option<HeapProd<f32>> = None;
+
+        match monitor_device_id {
+            Some(mon_id) if mon_id == out_id => {
+                active.info.monitor = MonitorState::SameAsOutput;
+            }
+            Some(mon_id) => match CString::new(mon_id) {
+                Ok(mon_dev_c) => {
+                    let mon_rb = HeapRb::<f32>::new(rb_capacity);
+                    let (m_prod, m_cons) = mon_rb.split();
+                    let mon_stream = unsafe {
+                        pa_stream_new(ctx, c"VoiceRust Monitor".as_ptr(), &out_spec, null())
+                    };
+                    if mon_stream.is_null() {
+                        active.info.monitor = MonitorState::Failed;
+                        active.info.monitor_warning = Some(format!(
+                            "Failed to create monitor stream: {}",
+                            pa_error_string(ctx)
+                        ));
+                    } else {
+                        let mon_state = Box::into_raw(Box::new(MonitorCallbackState {
+                            cons: m_cons,
+                            dsp: None,
+                            params: Arc::clone(&params),
+                            target_latency,
+                            high_water: target_latency.saturating_mul(3),
+                            last_valid: 0.0,
+                            monitor_fade: if params.monitor_enabled.load(Ordering::Relaxed) {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                            fade_step,
+                            smoothed_gain: db_to_linear(
+                                params.monitor_gain_db.load().clamp(-36.0, 12.0),
+                            ),
+                        }));
+                        unsafe {
+                            pa_stream_set_state_callback(
+                                mon_stream,
+                                Some(stream_state_signal_cb),
+                                ml as *mut c_void,
+                            );
+                            pa_stream_set_write_callback(
+                                mon_stream,
+                                Some(monitor_write_cb),
+                                mon_state as *mut c_void,
+                            );
                         }
-                        Err(err) => {
-                            unsafe {
-                                pa_stream_set_write_callback(mon_stream, None, null_mut());
-                                pa_stream_set_state_callback(mon_stream, None, null_mut());
-                                let _ = pa_stream_disconnect(mon_stream);
-                                pa_stream_unref(mon_stream);
-                                drop(Box::from_raw(mon_state));
+                        let rc = unsafe {
+                            pa_stream_connect_playback(
+                                mon_stream,
+                                mon_dev_c.as_ptr(),
+                                &play_attr,
+                                PA_STREAM_ADJUST_LATENCY,
+                                null(),
+                                null_mut(),
+                            )
+                        };
+                        let ready = if rc < 0 {
+                            Err(format!(
+                                "Could not connect monitor stream: {}",
+                                pa_error_string(ctx)
+                            ))
+                        } else {
+                            wait_stream_ready(ml, ctx, mon_stream, "Monitor")
+                        };
+
+                        match ready {
+                            Ok(()) => {
+                                unsafe {
+                                    pa_stream_set_state_callback(
+                                        mon_stream,
+                                        Some(runtime_monitor_error_cb),
+                                        Arc::as_ptr(&params) as *mut c_void,
+                                    );
+                                }
+                                active.monitor_stream = mon_stream;
+                                active.monitor_ctx = mon_state;
+                                monitor_prod = Some(m_prod);
+                                active.info.monitor = MonitorState::Active {
+                                    rate: sample_rate,
+                                    channels: 2,
+                                    resampled: false,
+                                };
                             }
-                            active.info.monitor = MonitorState::Failed;
-                            active.info.monitor_warning = Some(err);
+                            Err(err) => {
+                                unsafe {
+                                    pa_stream_set_write_callback(mon_stream, None, null_mut());
+                                    pa_stream_set_state_callback(mon_stream, None, null_mut());
+                                    let _ = pa_stream_disconnect(mon_stream);
+                                    pa_stream_unref(mon_stream);
+                                    drop(Box::from_raw(mon_state));
+                                }
+                                active.info.monitor = MonitorState::Failed;
+                                active.info.monitor_warning = Some(err);
+                            }
                         }
                     }
                 }
+                Err(_) => {
+                    active.info.monitor = MonitorState::Failed;
+                    active.info.monitor_warning =
+                        Some("Invalid monitor output device identifier".to_string());
+                }
+            },
+            None => {
+                active.info.monitor = MonitorState::Disabled;
             }
-            Err(_) => {
-                active.info.monitor = MonitorState::Failed;
-                active.info.monitor_warning =
-                    Some("Invalid monitor output device identifier".to_string());
-            }
-        },
-        _ => {
-            active.info.monitor = MonitorState::Disabled;
         }
-    }
 
-    let out_stream = unsafe { pa_stream_new(ctx, c"VoiceRust Output".as_ptr(), &out_spec, null()) };
-    if out_stream.is_null() {
-        let err = pa_error_string(ctx);
-        unsafe { pa_threaded_mainloop_unlock(ml) };
-        return Err(format!("Failed to create output stream: {err}"));
-    }
-    let out_state = Box::into_raw(Box::new(OutputCallbackState {
-        cons: main_cons,
-        monitor_prod,
-        dsp: DspChain::new(sample_rate as f32),
-        params: Arc::clone(&params),
-        target_latency,
-        high_water: target_latency.saturating_mul(3),
-        last_valid: 0.0,
-    }));
-    active.output_stream = out_stream;
-    active.output_ctx = out_state;
+        let out_stream =
+            unsafe { pa_stream_new(ctx, c"VoiceRust Output".as_ptr(), &out_spec, null()) };
+        if out_stream.is_null() {
+            let err = pa_error_string(ctx);
+            unsafe { pa_threaded_mainloop_unlock(ml) };
+            return Err(format!("Failed to create output stream: {err}"));
+        }
+        let out_state = Box::into_raw(Box::new(OutputCallbackState {
+            cons: main_cons,
+            monitor_prod,
+            dsp: DspChain::new(sample_rate as f32),
+            params: Arc::clone(&params),
+            target_latency,
+            high_water: target_latency.saturating_mul(3),
+            last_valid: 0.0,
+        }));
+        active.output_stream = out_stream;
+        active.output_ctx = out_state;
 
-    unsafe {
-        pa_stream_set_state_callback(out_stream, Some(stream_state_signal_cb), ml as *mut c_void);
-        pa_stream_set_write_callback(out_stream, Some(output_write_cb), out_state as *mut c_void);
-    }
-    if unsafe {
-        pa_stream_connect_playback(
-            out_stream,
-            out_dev_c.as_ptr(),
-            &play_attr,
-            PA_STREAM_ADJUST_LATENCY,
-            null(),
-            null_mut(),
-        )
-    } < 0
-    {
-        let err = pa_error_string(ctx);
-        unsafe { pa_threaded_mainloop_unlock(ml) };
-        return Err(format!("Failed to connect output stream: {err}"));
-    }
-    if let Err(err) = wait_stream_ready(ml, ctx, out_stream, "Output") {
-        unsafe { pa_threaded_mainloop_unlock(ml) };
-        return Err(err);
-    }
-    unsafe {
-        pa_stream_set_state_callback(
-            out_stream,
-            Some(runtime_stream_error_cb),
-            Arc::as_ptr(&params) as *mut c_void,
-        );
+        unsafe {
+            pa_stream_set_state_callback(
+                out_stream,
+                Some(stream_state_signal_cb),
+                ml as *mut c_void,
+            );
+            pa_stream_set_write_callback(
+                out_stream,
+                Some(output_write_cb),
+                out_state as *mut c_void,
+            );
+        }
+        if unsafe {
+            pa_stream_connect_playback(
+                out_stream,
+                out_dev_c.as_ptr(),
+                &play_attr,
+                PA_STREAM_ADJUST_LATENCY,
+                null(),
+                null_mut(),
+            )
+        } < 0
+        {
+            let err = pa_error_string(ctx);
+            unsafe { pa_threaded_mainloop_unlock(ml) };
+            return Err(format!("Failed to connect output stream: {err}"));
+        }
+        if let Err(err) = wait_stream_ready(ml, ctx, out_stream, "Output") {
+            unsafe { pa_threaded_mainloop_unlock(ml) };
+            return Err(err);
+        }
+        unsafe {
+            pa_stream_set_state_callback(
+                out_stream,
+                Some(runtime_stream_error_cb),
+                Arc::as_ptr(&params) as *mut c_void,
+            );
+        }
+    } else if let Some(mon_id) = monitor_device_id {
+        let mon_dev_c = match CString::new(mon_id) {
+            Ok(c) => c,
+            Err(_) => {
+                unsafe { pa_threaded_mainloop_unlock(ml) };
+                return Err("Invalid monitor output device identifier".to_string());
+            }
+        };
+
+        let mon_stream =
+            unsafe { pa_stream_new(ctx, c"VoiceRust Monitor".as_ptr(), &out_spec, null()) };
+        if mon_stream.is_null() {
+            let err = pa_error_string(ctx);
+            unsafe { pa_threaded_mainloop_unlock(ml) };
+            return Err(format!("Failed to create monitor stream: {err}"));
+        }
+        let mon_state = Box::into_raw(Box::new(MonitorCallbackState {
+            cons: main_cons,
+            dsp: Some(DspChain::new(sample_rate as f32)),
+            params: Arc::clone(&params),
+            target_latency,
+            high_water: target_latency.saturating_mul(3),
+            last_valid: 0.0,
+            monitor_fade: if params.monitor_enabled.load(Ordering::Relaxed) {
+                1.0
+            } else {
+                0.0
+            },
+            fade_step,
+            smoothed_gain: db_to_linear(params.monitor_gain_db.load().clamp(-36.0, 12.0)),
+        }));
+        active.monitor_stream = mon_stream;
+        active.monitor_ctx = mon_state;
+
+        unsafe {
+            pa_stream_set_state_callback(
+                mon_stream,
+                Some(stream_state_signal_cb),
+                ml as *mut c_void,
+            );
+            pa_stream_set_write_callback(
+                mon_stream,
+                Some(monitor_write_cb),
+                mon_state as *mut c_void,
+            );
+        }
+        if unsafe {
+            pa_stream_connect_playback(
+                mon_stream,
+                mon_dev_c.as_ptr(),
+                &play_attr,
+                PA_STREAM_ADJUST_LATENCY,
+                null(),
+                null_mut(),
+            )
+        } < 0
+        {
+            let err = pa_error_string(ctx);
+            unsafe { pa_threaded_mainloop_unlock(ml) };
+            return Err(format!("Failed to connect monitor stream: {err}"));
+        }
+        if let Err(err) = wait_stream_ready(ml, ctx, mon_stream, "Monitor") {
+            unsafe { pa_threaded_mainloop_unlock(ml) };
+            return Err(err);
+        }
+        unsafe {
+            pa_stream_set_state_callback(
+                mon_stream,
+                Some(runtime_stream_error_cb),
+                Arc::as_ptr(&params) as *mut c_void,
+            );
+        }
+        active.info.monitor = MonitorState::Active {
+            rate: sample_rate,
+            channels: 2,
+            resampled: false,
+        };
     }
 
     let in_stream = unsafe { pa_stream_new(ctx, c"VoiceRust Input".as_ptr(), &in_spec, null()) };

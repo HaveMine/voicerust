@@ -7,7 +7,7 @@ use eframe::egui::{
     StrokeKind, Vec2,
 };
 
-use crate::audio::{AudioDeviceInfo, AudioEngine, MonitorState};
+use crate::audio::{AudioDeviceInfo, AudioEngine, MonitorState, is_virtual_output_device};
 use crate::dsp::linear_to_db;
 use crate::state::{Preset, SharedParams};
 
@@ -30,7 +30,7 @@ pub struct VoiceChangerApp {
     input_devices: Vec<AudioDeviceInfo>,
     output_devices: Vec<AudioDeviceInfo>,
     selected_input: String,
-    selected_output: String,
+    selected_output: Option<String>,
     selected_monitor: Option<String>,
     buffer_frames: u32,
 
@@ -57,15 +57,8 @@ impl VoiceChangerApp {
             .first()
             .map(|d| d.id.clone())
             .unwrap_or_default();
-        let selected_output = output_devices
-            .first()
-            .map(|d| d.id.clone())
-            .unwrap_or_default();
-        let selected_monitor = output_devices
-            .iter()
-            .find(|d| d.is_default)
-            .or_else(|| output_devices.first())
-            .map(|d| d.id.clone());
+        let selected_output = pick_default_virtual_output(&output_devices);
+        let selected_monitor = pick_default_monitor_output(&output_devices);
 
         Self {
             engine,
@@ -97,26 +90,21 @@ impl VoiceChangerApp {
                 .map(|d| d.id.clone())
                 .unwrap_or_default();
         }
-        if !self
-            .output_devices
-            .iter()
-            .any(|d| d.id == self.selected_output)
-        {
-            self.selected_output = self
-                .output_devices
-                .first()
-                .map(|d| d.id.clone())
-                .unwrap_or_default();
+        match &self.selected_output {
+            Some(out_id) if !self.output_devices.iter().any(|d| d.id == *out_id) => {
+                self.selected_output = pick_default_virtual_output(&self.output_devices);
+            }
+            None => {
+                if let Some(virt) = pick_default_virtual_output(&self.output_devices) {
+                    self.selected_output = Some(virt);
+                }
+            }
+            _ => {}
         }
         if let Some(ref mon_id) = self.selected_monitor
             && !self.output_devices.iter().any(|d| d.id == *mon_id)
         {
-            self.selected_monitor = self
-                .output_devices
-                .iter()
-                .find(|d| d.is_default)
-                .or_else(|| self.output_devices.first())
-                .map(|d| d.id.clone());
+            self.selected_monitor = pick_default_monitor_output(&self.output_devices);
         }
     }
 
@@ -125,14 +113,19 @@ impl VoiceChangerApp {
             self.engine.stop(&self.params);
             self.error_message = None;
         } else {
-            if self.selected_input.is_empty() || self.selected_output.is_empty() {
-                self.error_message =
-                    Some("Select both an input microphone and an output device first.".to_string());
+            if self.selected_input.is_empty() {
+                self.error_message = Some("Select an input microphone first.".to_string());
+                return;
+            }
+            if self.selected_output.is_none() && self.selected_monitor.is_none() {
+                self.error_message = Some(
+                    "Select an Output Device or a Monitor Output Device first.".to_string(),
+                );
                 return;
             }
             match self.engine.start(
                 &self.selected_input,
-                &self.selected_output,
+                self.selected_output.as_deref(),
                 self.selected_monitor.as_deref(),
                 self.buffer_frames,
                 Arc::clone(&self.params),
@@ -382,23 +375,59 @@ impl VoiceChangerApp {
                         });
                     });
 
-                    let output_selected_label =
-                        device_display_label(&self.output_devices, &self.selected_output);
+                    let output_selected_label = match &self.selected_output {
+                        Some(id) => truncate_label(
+                            &device_display_label(&self.output_devices, id),
+                            42,
+                        ),
+                        None => "None (Local Test Only)".to_string(),
+                    };
                     ui.add_enabled_ui(!running, |ui| {
                         egui::ComboBox::from_id_salt("output_device_combo")
                             .width(ui.available_width())
-                            .selected_text(truncate_label(&output_selected_label, 42))
+                            .selected_text(output_selected_label)
                             .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.selected_output,
+                                    None,
+                                    "None (Local Test Only)",
+                                );
                                 for dev in &self.output_devices {
-                                    let label = format_device_label(dev);
+                                    let label = format_output_device_label(dev);
                                     ui.selectable_value(
                                         &mut self.selected_output,
-                                        dev.id.clone(),
+                                        Some(dev.id.clone()),
                                         label,
                                     );
                                 }
                             });
                     });
+
+                    let physical_output_selected = self
+                        .selected_output
+                        .as_deref()
+                        .and_then(|id| self.output_devices.iter().find(|d| d.id == id))
+                        .is_some_and(|dev| !is_virtual_output_device(dev));
+
+                    if self.selected_output.is_none() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Local test mode — toggle Listen Myself below to preview voice.",
+                            )
+                            .size(11.0)
+                            .color(ACCENT),
+                        );
+                    } else if physical_output_selected {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Warning: Physical output selected — use headphones or a Virtual Mic to avoid feedback.",
+                            )
+                            .size(11.0)
+                            .color(WARN_AMBER),
+                        );
+                    }
 
                     ui.add_space(10.0);
                     level_meter(ui, "OUTPUT", self.out_meter_smooth, self.out_peak_hold);
@@ -418,10 +447,8 @@ impl VoiceChangerApp {
             ui.separator();
             ui.add_space(8.0);
 
-            let same_as_output = self
-                .selected_monitor
-                .as_deref()
-                .is_some_and(|m| m == self.selected_output);
+            let same_as_output = self.selected_monitor.is_some()
+                && self.selected_monitor == self.selected_output;
             let live_monitor_state = self.engine.stream_info().map(|i| i.monitor);
             let monitor_failed = live_monitor_state == Some(MonitorState::Failed);
             let can_listen =
@@ -797,7 +824,15 @@ impl eframe::App for VoiceChangerApp {
             });
 
         if self.engine.is_running() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            let (focused, minimized) = ctx.input(|i| {
+                (
+                    i.focused,
+                    i.viewport().minimized.unwrap_or(false),
+                )
+            });
+            if focused && !minimized {
+                ctx.request_repaint_after(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -1018,6 +1053,31 @@ fn peak_decay(current: f32, target: f32) -> f32 {
         target
     } else {
         (current * 0.94).max(target)
+    }
+}
+
+fn pick_default_virtual_output(output_devices: &[AudioDeviceInfo]) -> Option<String> {
+    output_devices
+        .iter()
+        .find(|d| is_virtual_output_device(d))
+        .map(|d| d.id.clone())
+}
+
+fn pick_default_monitor_output(output_devices: &[AudioDeviceInfo]) -> Option<String> {
+    output_devices
+        .iter()
+        .find(|d| d.is_default && !is_virtual_output_device(d))
+        .or_else(|| output_devices.iter().find(|d| !is_virtual_output_device(d)))
+        .or_else(|| output_devices.first())
+        .map(|d| d.id.clone())
+}
+
+fn format_output_device_label(dev: &AudioDeviceInfo) -> String {
+    let base = format_device_label(dev);
+    if is_virtual_output_device(dev) {
+        format!("[Virtual] {base}")
+    } else {
+        base
     }
 }
 
