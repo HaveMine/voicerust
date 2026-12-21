@@ -811,6 +811,7 @@ pub struct HotkeyManager {
     params: Arc<SharedParams>,
     runtime: Arc<Mutex<HotkeyRuntimeData>>,
     status: Arc<Mutex<HotkeyStatus>>,
+    #[allow(dead_code)]
     event_tx: Sender<HotkeyEvent>,
     event_rx: Receiver<HotkeyEvent>,
     backend: Option<BackendHandle>,
@@ -1335,12 +1336,14 @@ mod win32 {
     const MOD_NOREPEAT: u32 = 0x4000;
 
     #[repr(C)]
+    #[allow(dead_code)]
     struct Point {
         x: i32,
         y: i32,
     }
 
     #[repr(C)]
+    #[allow(dead_code)]
     struct Msg {
         hwnd: *mut c_void,
         message: u32,
