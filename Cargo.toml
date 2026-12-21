@@ -9,6 +9,10 @@ cpal = "0.15"
 eframe = "0.31"
 ringbuf = "0.4"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+zbus = "4.4"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

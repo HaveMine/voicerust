@@ -51,6 +51,77 @@ impl Preset {
             Self::Retro8Bit => "Retro 8-Bit",
         }
     }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|p| p.label() == label)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DspSnapshot {
+    pub gate_enabled: bool,
+    pub gate_threshold_db: f32,
+    pub gate_attack_ms: f32,
+    pub gate_release_ms: f32,
+
+    pub pitch_enabled: bool,
+    pub pitch_semitones: f32,
+    pub pitch_mix: f32,
+
+    pub robot_enabled: bool,
+    pub robot_freq_hz: f32,
+    pub robot_mix: f32,
+
+    pub radio_enabled: bool,
+    pub radio_low_hz: f32,
+    pub radio_high_hz: f32,
+    pub radio_drive: f32,
+    pub radio_mix: f32,
+
+    pub crush_enabled: bool,
+    pub crush_bits: f32,
+    pub crush_downsample: f32,
+    pub crush_mix: f32,
+
+    pub reverb_enabled: bool,
+    pub reverb_room_size: f32,
+    pub reverb_damping: f32,
+    pub reverb_mix: f32,
+}
+
+impl Default for DspSnapshot {
+    fn default() -> Self {
+        Self {
+            gate_enabled: true,
+            gate_threshold_db: -48.0,
+            gate_attack_ms: 2.0,
+            gate_release_ms: 80.0,
+
+            pitch_enabled: false,
+            pitch_semitones: 0.0,
+            pitch_mix: 1.0,
+
+            robot_enabled: false,
+            robot_freq_hz: 90.0,
+            robot_mix: 0.75,
+
+            radio_enabled: false,
+            radio_low_hz: 300.0,
+            radio_high_hz: 3000.0,
+            radio_drive: 4.5,
+            radio_mix: 1.0,
+
+            crush_enabled: false,
+            crush_bits: 6.0,
+            crush_downsample: 6.0,
+            crush_mix: 1.0,
+
+            reverb_enabled: false,
+            reverb_room_size: 0.6,
+            reverb_damping: 0.4,
+            reverb_mix: 0.35,
+        }
+    }
 }
 
 pub struct SharedParams {
@@ -161,6 +232,89 @@ impl SharedParams {
         self.underruns.store(0, Ordering::Relaxed);
         self.stream_error.store(false, Ordering::Relaxed);
         self.monitor_stream_error.store(false, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> DspSnapshot {
+        DspSnapshot {
+            gate_enabled: self.gate_enabled.load(Ordering::Relaxed),
+            gate_threshold_db: self.gate_threshold_db.load(),
+            gate_attack_ms: self.gate_attack_ms.load(),
+            gate_release_ms: self.gate_release_ms.load(),
+
+            pitch_enabled: self.pitch_enabled.load(Ordering::Relaxed),
+            pitch_semitones: self.pitch_semitones.load(),
+            pitch_mix: self.pitch_mix.load(),
+
+            robot_enabled: self.robot_enabled.load(Ordering::Relaxed),
+            robot_freq_hz: self.robot_freq_hz.load(),
+            robot_mix: self.robot_mix.load(),
+
+            radio_enabled: self.radio_enabled.load(Ordering::Relaxed),
+            radio_low_hz: self.radio_low_hz.load(),
+            radio_high_hz: self.radio_high_hz.load(),
+            radio_drive: self.radio_drive.load(),
+            radio_mix: self.radio_mix.load(),
+
+            crush_enabled: self.crush_enabled.load(Ordering::Relaxed),
+            crush_bits: self.crush_bits.load(),
+            crush_downsample: self.crush_downsample.load(),
+            crush_mix: self.crush_mix.load(),
+
+            reverb_enabled: self.reverb_enabled.load(Ordering::Relaxed),
+            reverb_room_size: self.reverb_room_size.load(),
+            reverb_damping: self.reverb_damping.load(),
+            reverb_mix: self.reverb_mix.load(),
+        }
+    }
+
+    pub fn apply_snapshot(&self, snap: &DspSnapshot, clear_bypass: bool) {
+        if clear_bypass {
+            self.bypass.store(false, Ordering::Relaxed);
+        }
+
+        self.gate_enabled.store(snap.gate_enabled, Ordering::Relaxed);
+        self.gate_threshold_db
+            .store(snap.gate_threshold_db.clamp(-80.0, 0.0));
+        self.gate_attack_ms
+            .store(snap.gate_attack_ms.clamp(0.5, 50.0));
+        self.gate_release_ms
+            .store(snap.gate_release_ms.clamp(10.0, 500.0));
+
+        self.pitch_enabled
+            .store(snap.pitch_enabled, Ordering::Relaxed);
+        self.pitch_semitones
+            .store(snap.pitch_semitones.clamp(-12.0, 12.0));
+        self.pitch_mix.store(snap.pitch_mix.clamp(0.0, 1.0));
+
+        self.robot_enabled
+            .store(snap.robot_enabled, Ordering::Relaxed);
+        self.robot_freq_hz
+            .store(snap.robot_freq_hz.clamp(20.0, 500.0));
+        self.robot_mix.store(snap.robot_mix.clamp(0.0, 1.0));
+
+        self.radio_enabled
+            .store(snap.radio_enabled, Ordering::Relaxed);
+        self.radio_low_hz
+            .store(snap.radio_low_hz.clamp(100.0, 1000.0));
+        self.radio_high_hz
+            .store(snap.radio_high_hz.clamp(1500.0, 6000.0));
+        self.radio_drive.store(snap.radio_drive.clamp(1.0, 15.0));
+        self.radio_mix.store(snap.radio_mix.clamp(0.0, 1.0));
+
+        self.crush_enabled
+            .store(snap.crush_enabled, Ordering::Relaxed);
+        self.crush_bits.store(snap.crush_bits.clamp(2.0, 16.0));
+        self.crush_downsample
+            .store(snap.crush_downsample.clamp(1.0, 32.0));
+        self.crush_mix.store(snap.crush_mix.clamp(0.0, 1.0));
+
+        self.reverb_enabled
+            .store(snap.reverb_enabled, Ordering::Relaxed);
+        self.reverb_room_size
+            .store(snap.reverb_room_size.clamp(0.1, 0.95));
+        self.reverb_damping
+            .store(snap.reverb_damping.clamp(0.0, 0.9));
+        self.reverb_mix.store(snap.reverb_mix.clamp(0.0, 1.0));
     }
 
     pub fn apply_preset(&self, preset: Preset) {

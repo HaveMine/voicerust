@@ -1,5 +1,7 @@
 mod audio;
+mod config;
 mod dsp;
+mod hotkeys;
 #[cfg(target_os = "linux")]
 mod pulse;
 mod state;
