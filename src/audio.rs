@@ -45,6 +45,25 @@ pub fn is_virtual_output_device(dev: &AudioDeviceInfo) -> bool {
     PATTERNS.iter().any(|p| id.contains(p) || label.contains(p))
 }
 
+pub fn is_virtual_loopback_input(dev: &AudioDeviceInfo) -> bool {
+    let id = dev.id.to_ascii_lowercase();
+    let label = dev.label.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "voicerust_mic",
+        "voicerust_virtual_mic",
+        "voicerust virtual mic",
+        "cable output",
+        "vb-audio",
+        "vb-cable",
+        "voicemeeter out",
+        "blackhole",
+        "soundflower",
+        "virtual_mic",
+        "virtual-mic",
+    ];
+    PATTERNS.iter().any(|p| id.contains(p) || label.contains(p))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorState {
     Disabled,
@@ -73,6 +92,8 @@ pub struct AudioEngine {
     active: Option<ActiveBackend>,
     #[cfg(target_os = "linux")]
     use_pulse: bool,
+    #[cfg(target_os = "linux")]
+    virtual_mic: Option<crate::pulse::VirtualMicHandle>,
 }
 
 enum ActiveBackend {
@@ -94,6 +115,37 @@ impl AudioEngine {
             active: None,
             #[cfg(target_os = "linux")]
             use_pulse: false,
+            #[cfg(target_os = "linux")]
+            virtual_mic: None,
+        }
+    }
+
+    pub fn ensure_virtual_mic(&mut self) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        {
+            match crate::pulse::VirtualMicHandle::ensure() {
+                Ok(handle) => {
+                    if let Some(existing) = &mut self.virtual_mic {
+                        existing.merge_from(handle);
+                    } else {
+                        self.virtual_mic = Some(handle);
+                    }
+                    Ok(true)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(false)
+        }
+    }
+
+    pub fn shutdown(&mut self, params: &SharedParams) {
+        self.stop(params);
+        #[cfg(target_os = "linux")]
+        {
+            self.virtual_mic = None;
         }
     }
 
@@ -347,11 +399,15 @@ fn list_cpal_input_devices() -> Vec<AudioDeviceInfo> {
                     continue;
                 }
                 let is_default = default_name.as_deref() == Some(name.as_str());
-                list.push(AudioDeviceInfo {
+                let info = AudioDeviceInfo {
                     id: name.clone(),
                     label: name,
                     is_default,
-                });
+                };
+                if is_virtual_loopback_input(&info) {
+                    continue;
+                }
+                list.push(info);
             }
         }
     }
@@ -375,11 +431,15 @@ fn list_cpal_output_devices() -> Vec<AudioDeviceInfo> {
                     continue;
                 }
                 let is_default = default_name.as_deref() == Some(name.as_str());
-                list.push(AudioDeviceInfo {
+                let info = AudioDeviceInfo {
                     id: name.clone(),
                     label: name,
                     is_default,
-                });
+                };
+                if is_virtual_loopback_input(&info) {
+                    continue;
+                }
+                list.push(info);
             }
         }
     }

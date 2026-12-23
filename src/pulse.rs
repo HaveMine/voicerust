@@ -4,13 +4,17 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{self, null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
-use crate::audio::{AudioDeviceInfo, MonitorState, StreamInfo};
+use crate::audio::{AudioDeviceInfo, MonitorState, StreamInfo, is_virtual_loopback_input};
 use crate::dsp::{DspChain, db_to_linear, soft_limit};
 use crate::state::SharedParams;
+
+pub const VIRTUAL_SINK_ID: &str = "VoiceRust_Sink";
+pub const VIRTUAL_MIC_ID: &str = "VoiceRust_Mic";
 
 const PA_CHANNELS_MAX: usize = 32;
 const PA_INVALID_INDEX: u32 = u32::MAX;
@@ -136,6 +140,8 @@ type PaSinkInfoCb =
 type PaSourceInfoCb =
     Option<unsafe extern "C" fn(*mut PaContext, *const PaSourceInfo, c_int, *mut c_void)>;
 type PaServerInfoCb = Option<unsafe extern "C" fn(*mut PaContext, *const PaServerInfo, *mut c_void)>;
+type PaContextIndexCb = Option<unsafe extern "C" fn(*mut PaContext, u32, *mut c_void)>;
+type PaContextSuccessCb = Option<unsafe extern "C" fn(*mut PaContext, c_int, *mut c_void)>;
 
 #[link(name = "pulse")]
 unsafe extern "C" {
@@ -179,6 +185,19 @@ unsafe extern "C" {
     fn pa_context_get_sink_info_list(
         c: *mut PaContext,
         cb: PaSinkInfoCb,
+        userdata: *mut c_void,
+    ) -> *mut PaOperation;
+    fn pa_context_load_module(
+        c: *mut PaContext,
+        name: *const c_char,
+        argument: *const c_char,
+        cb: PaContextIndexCb,
+        userdata: *mut c_void,
+    ) -> *mut PaOperation;
+    fn pa_context_unload_module(
+        c: *mut PaContext,
+        idx: u32,
+        cb: PaContextSuccessCb,
         userdata: *mut c_void,
     ) -> *mut PaOperation;
 
@@ -517,6 +536,76 @@ impl PulseSession {
         state.items
     }
 
+    fn load_module(&self, name: &str, argument: &str) -> Result<u32, String> {
+        struct LoadState {
+            ml: *mut PaThreadedMainloop,
+            idx: u32,
+        }
+
+        unsafe extern "C" fn cb(_c: *mut PaContext, idx: u32, userdata: *mut c_void) {
+            let state = unsafe { &mut *(userdata as *mut LoadState) };
+            state.idx = idx;
+            unsafe { pa_threaded_mainloop_signal(state.ml, 0) };
+        }
+
+        let name_c = CString::new(name).map_err(|_| "Invalid module name".to_string())?;
+        let arg_c = CString::new(argument).map_err(|_| "Invalid module argument".to_string())?;
+
+        let mut state = LoadState {
+            ml: self.ml,
+            idx: PA_INVALID_INDEX,
+        };
+
+        unsafe { pa_threaded_mainloop_lock(self.ml) };
+        let op = unsafe {
+            pa_context_load_module(
+                self.ctx,
+                name_c.as_ptr(),
+                arg_c.as_ptr(),
+                Some(cb),
+                &mut state as *mut LoadState as *mut _,
+            )
+        };
+        self.wait_op(op);
+        let err = if state.idx == PA_INVALID_INDEX {
+            Some(pa_error_string(self.ctx))
+        } else {
+            None
+        };
+        unsafe { pa_threaded_mainloop_unlock(self.ml) };
+
+        if let Some(msg) = err {
+            Err(format!("Failed to load {name}: {msg}"))
+        } else {
+            Ok(state.idx)
+        }
+    }
+
+    fn unload_module(&self, idx: u32) {
+        struct UnloadState {
+            ml: *mut PaThreadedMainloop,
+        }
+
+        unsafe extern "C" fn cb(_c: *mut PaContext, _success: c_int, userdata: *mut c_void) {
+            let state = unsafe { &mut *(userdata as *mut UnloadState) };
+            unsafe { pa_threaded_mainloop_signal(state.ml, 0) };
+        }
+
+        let mut state = UnloadState { ml: self.ml };
+
+        unsafe { pa_threaded_mainloop_lock(self.ml) };
+        let op = unsafe {
+            pa_context_unload_module(
+                self.ctx,
+                idx,
+                Some(cb),
+                &mut state as *mut UnloadState as *mut _,
+            )
+        };
+        self.wait_op(op);
+        unsafe { pa_threaded_mainloop_unlock(self.ml) };
+    }
+
     fn into_raw(self) -> (*mut PaThreadedMainloop, *mut PaContext) {
         let pair = (self.ml, self.ctx);
         std::mem::forget(self);
@@ -544,10 +633,115 @@ struct ServerDefaults {
     sample_rate: u32,
 }
 
+pub struct VirtualMicHandle {
+    sink_module_idx: Option<u32>,
+    source_module_idx: Option<u32>,
+}
+
+impl VirtualMicHandle {
+    pub fn ensure() -> Result<Self, String> {
+        let session = PulseSession::connect()?;
+        let defaults = session.query_server_info();
+
+        let existing_sinks = session.list_sinks(&defaults.default_sink);
+        let has_sink = existing_sinks.iter().any(|s| s.id == VIRTUAL_SINK_ID);
+
+        let sink_module_idx = if has_sink {
+            None
+        } else {
+            let idx = session.load_module(
+                "module-null-sink",
+                "sink_name=VoiceRust_Sink sink_properties=device.description=VoiceRust_Virtual_Output",
+            )?;
+            for _ in 0..20 {
+                if session
+                    .list_sinks(&defaults.default_sink)
+                    .iter()
+                    .any(|s| s.id == VIRTUAL_SINK_ID)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Some(idx)
+        };
+
+        let existing_sources = session.list_sources(&defaults.default_source);
+        let has_mic = existing_sources.iter().any(|s| s.id == VIRTUAL_MIC_ID);
+
+        let source_module_idx = if has_mic {
+            None
+        } else {
+            match session.load_module(
+                "module-remap-source",
+                "master=VoiceRust_Sink.monitor source_name=VoiceRust_Mic source_properties=device.description=VoiceRust_Virtual_Mic",
+            ) {
+                Ok(idx) => {
+                    for _ in 0..20 {
+                        if session
+                            .list_sources(&defaults.default_source)
+                            .iter()
+                            .any(|s| s.id == VIRTUAL_MIC_ID)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Some(idx)
+                }
+                Err(err) => {
+                    if let Some(s_idx) = sink_module_idx {
+                        session.unload_module(s_idx);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+        Ok(Self {
+            sink_module_idx,
+            source_module_idx,
+        })
+    }
+
+    pub fn merge_from(&mut self, mut other: Self) {
+        if let Some(idx) = other.sink_module_idx.take() {
+            self.sink_module_idx = Some(idx);
+        }
+        if let Some(idx) = other.source_module_idx.take() {
+            self.source_module_idx = Some(idx);
+        }
+    }
+
+    pub fn unload(&mut self) {
+        if self.source_module_idx.is_none() && self.sink_module_idx.is_none() {
+            return;
+        }
+        if let Ok(session) = PulseSession::connect() {
+            if let Some(idx) = self.source_module_idx.take() {
+                session.unload_module(idx);
+            }
+            if let Some(idx) = self.sink_module_idx.take() {
+                session.unload_module(idx);
+            }
+        } else {
+            self.source_module_idx = None;
+            self.sink_module_idx = None;
+        }
+    }
+}
+
+impl Drop for VirtualMicHandle {
+    fn drop(&mut self) {
+        self.unload();
+    }
+}
+
 pub fn list_devices() -> Option<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>)> {
     let session = PulseSession::connect().ok()?;
     let defaults = session.query_server_info();
-    let inputs = session.list_sources(&defaults.default_source);
+    let mut inputs = session.list_sources(&defaults.default_source);
+    inputs.retain(|d| !is_virtual_loopback_input(d));
     let outputs = session.list_sinks(&defaults.default_sink);
     Some((inputs, outputs))
 }

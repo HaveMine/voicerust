@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use crate::audio::{AudioDeviceInfo, AudioEngine, MonitorState, is_virtual_output_device};
-use crate::config::{AppConfig, CustomPreset, HotkeyConfig, PRESET_SLOT_COUNT, config_file_path};
+use crate::config::{AppConfig, CustomPreset, HotkeyConfig, PRESET_SLOT_COUNT};
 use crate::dsp::linear_to_db;
 use crate::hotkeys::{
     HotkeyAction, HotkeyBinding, HotkeyKey, HotkeyManager, HotkeyRuntimeData, HotkeyStatus,
@@ -63,7 +63,6 @@ impl VoiceChangerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_dark_theme(&cc.egui_ctx);
 
-        let had_saved_config = config_file_path().is_some_and(|p| p.exists());
         let saved = AppConfig::load();
 
         let params = Arc::new(SharedParams::default());
@@ -73,6 +72,7 @@ impl VoiceChangerApp {
         params.apply_snapshot(&saved.dsp, false);
 
         let mut engine = AudioEngine::new();
+        let _ = engine.ensure_virtual_mic();
         let (input_devices, output_devices) = engine.list_devices();
 
         let selected_input = saved
@@ -81,13 +81,10 @@ impl VoiceChangerApp {
             .or_else(|| input_devices.first().map(|d| d.id.clone()))
             .unwrap_or_default();
 
-        let selected_output = if had_saved_config {
-            saved
-                .output_device
-                .filter(|id| output_devices.iter().any(|d| d.id == *id))
-        } else {
-            pick_default_virtual_output(&output_devices)
-        };
+        let selected_output = saved
+            .output_device
+            .filter(|id| output_devices.iter().any(|d| d.id == *id))
+            .or_else(|| pick_default_virtual_output(&output_devices));
 
         let selected_monitor = saved
             .monitor_device
@@ -323,6 +320,7 @@ impl VoiceChangerApp {
     }
 
     fn refresh_devices(&mut self) {
+        let _ = self.engine.ensure_virtual_mic();
         let (inputs, outputs) = self.engine.list_devices();
         self.input_devices = inputs;
         self.output_devices = outputs;
@@ -606,10 +604,28 @@ impl VoiceChangerApp {
                 });
 
                 cols[1].vertical(|ui| {
+                    let selected_output_dev = self
+                        .selected_output
+                        .as_deref()
+                        .and_then(|id| self.output_devices.iter().find(|d| d.id == id));
+                    let virtual_output_selected =
+                        selected_output_dev.is_some_and(is_virtual_output_device);
+                    let physical_output_selected =
+                        selected_output_dev.is_some_and(|dev| !is_virtual_output_device(dev));
+
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Output Device (Virtual Cable / Sink)").color(TEXT_MUTED),
                         );
+                        let (route_badge, route_color) = if virtual_output_selected {
+                            ("VIRTUAL MIC", ACCENT)
+                        } else if physical_output_selected {
+                            ("PHYSICAL", WARN_AMBER)
+                        } else {
+                            ("LOCAL TEST", TEXT_MUTED)
+                        };
+                        status_pill(ui, route_badge, route_color);
+
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_enabled_ui(!running, |ui| {
                                 egui::ComboBox::from_id_salt("buffer_size_combo")
@@ -672,20 +688,22 @@ impl VoiceChangerApp {
                             });
                     });
 
-                    let physical_output_selected = self
-                        .selected_output
-                        .as_deref()
-                        .and_then(|id| self.output_devices.iter().find(|d| d.id == id))
-                        .is_some_and(|dev| !is_virtual_output_device(dev));
-
-                    if self.selected_output.is_none() {
+                    if virtual_output_selected {
+                        ui.add_space(4.0);
+                        let hint = if self.selected_output.as_deref() == Some("VoiceRust_Sink") {
+                            "Discord / OBS: select 'VoiceRust_Virtual_Mic' as Microphone."
+                        } else {
+                            "Virtual mic routing ready — select matching virtual mic in Discord / OBS."
+                        };
+                        ui.label(RichText::new(hint).size(11.0).color(ACCENT));
+                    } else if self.selected_output.is_none() {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
                                 "Local test mode — toggle Listen Myself below to preview voice.",
                             )
                             .size(11.0)
-                            .color(ACCENT),
+                            .color(TEXT_MUTED),
                         );
                     } else if physical_output_selected {
                         ui.add_space(4.0);
@@ -1471,6 +1489,7 @@ impl eframe::App for VoiceChangerApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_config_now();
+        self.engine.shutdown(&self.params);
     }
 }
 
