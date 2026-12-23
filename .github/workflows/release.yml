@@ -26,6 +26,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: version
         shell: bash
         run: |
@@ -33,7 +35,30 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
           else
-            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+            CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+            LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
+            if [[ -z "${LATEST_TAG}" ]]; then
+              VERSION="${CARGO_VER}"
+            else
+              LATEST_VER="${LATEST_TAG#v}"
+              HIGHEST="$(printf '%s\n%s\n' "${CARGO_VER}" "${LATEST_VER}" | sort -V | tail -n1)"
+              if [[ "${CARGO_VER}" != "${LATEST_VER}" && "${HIGHEST}" == "${CARGO_VER}" ]]; then
+                VERSION="${CARGO_VER}"
+              else
+                IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST_VER}"
+                LOG_TEXT="$(git log "${LATEST_TAG}..HEAD" --format='%s%n%b' 2>/dev/null || true)"
+                if [[ -z "${LOG_TEXT}" ]]; then
+                  LOG_TEXT="$(git log -1 --format='%s%n%b')"
+                fi
+                if printf '%s\n' "${LOG_TEXT}" | grep -Eq '(^BREAKING CHANGE:|^[a-z]+(\([^)]+\))?!:)'; then
+                  VERSION="$((MAJOR + 1)).0.0"
+                elif printf '%s\n' "${LOG_TEXT}" | grep -Eq '^feat(\([^)]+\))?:'; then
+                  VERSION="${MAJOR}.$((MINOR + 1)).0"
+                else
+                  VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+                fi
+              fi
+            fi
             TAG="v${VERSION}"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -53,10 +78,6 @@ jobs:
             target: windows-x86_64
             bin: voicerust.exe
             archive: zip
-          - os: macos-latest
-            target: macos-aarch64
-            bin: voicerust
-            archive: tar.gz
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -139,3 +160,40 @@ jobs:
           generate_release_notes: true
           make_latest: true
           files: dist/*
+
+  release-macos:
+    needs: [prepare, release]
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Package macOS archive
+        shell: bash
+        run: |
+          STAGE="voicerust-${{ needs.prepare.outputs.tag }}-macos-aarch64"
+          mkdir -p "$STAGE"
+          cp target/release/voicerust README.md LICENSE "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Attach macOS asset to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          files: voicerust-*-macos-aarch64.tar.gz
